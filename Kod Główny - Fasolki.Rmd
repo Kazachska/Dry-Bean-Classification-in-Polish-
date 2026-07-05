@@ -1,0 +1,1155 @@
+---
+title: "Projekt na SL"
+author: "Karolina Pieńczak, Mikołaj Witos"
+date: "2026-04-04"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,cache = TRUE)
+```
+
+```{r}
+RNGversion("3.5.2")
+set.seed(123)
+
+```
+
+```{r}
+library(readxl)
+library(MASS)
+library(gmodels)
+library(klaR)
+library(caret)
+library(GGally)
+library(plotly)
+library(xgboost) 
+library(tree)
+library(ggplot2)
+library(DiagrammeR)
+```
+
+# EKSPLORACJA I PRZYGOTOWANIE DANYCH
+
+Ładujemy Datasecik
+```{r}
+dane= read_excel("DryBeanDataset/Dry_Bean_Dataset.xlsx")
+dane$Class = as.factor(dane$Class)
+summary(dane)
+table(dane$Class)
+```
+```{r}
+sum(is.na(dane)==TRUE)
+```
+Brak NA, FAJNIE
+
+## Sprawdzanie założeń  do LDA
+
+### Współliniowość
+
+```{r}
+#pairs(dane[, -ncol(dane)])
+```
+Jakieś pewne liniowe zależności widać (zakomentowałem bo za długo się ładuje)
+
+```{r}
+cor(dane[,-ncol(dane)])
+```
+Widać bardzo silne korelacje, miedzy niektórymi zmiennymi np. między Area a Major- i Minor-Axis Length, Część ShapeFactorów też tak działa. Jak z wariancjami?
+
+### Homoskedastyczność
+
+```{r}
+for (i in 1:(ncol(dane)-1)) {
+  print(var(dane[[i]], na.rm = TRUE))
+}
+  
+```
+Estymator wyriancji nie są rowne. Aby otrzymać dokładniejsze wyniki, wykonamy test statystyczny Flignera-Killeena. Gdyż użycie testów parametrycznych jest w tym przypadku trudne.
+
+```{r}
+
+
+for (i in 1:(ncol(dane)-1)) {
+  nazwa_kolumny <- colnames(dane)[i]
+  
+  
+  formula_testu <- as.formula(paste(nazwa_kolumny, "~ Class"))
+  
+  
+  wynik_testu <- fligner.test(formula_testu, data = dane)
+  
+  
+  cat("--- Cecha:", nazwa_kolumny, "---\n")
+  print(wynik_testu)
+  cat("\n")
+}
+```
+
+Test dla każdej cechy zwrócił p-wartość $p-$wartość na poziomie znacznie poniżej 5%. Oznacza to iż wariancje istotnie różnią się między klasami
+
+
+### Normalność
+
+```{r}
+# # Pobieramy unikalne nazwy klas (odmian fasoli)
+# klasy <- unique(dane$Class)
+# 
+# # Pętla po kolumnach (zmienne numeryczne)
+# for (i in 1:(ncol(dane) - 1)) {
+#   nazwa_kolumny <- colnames(dane)[i]
+#   
+#   # Pętla po klasach (odmiany fasoli)
+#   for (klasa in klasy) {
+#     
+#     # Filtrujemy dane: wybieramy wartości z i-tej kolumny tylko dla danej klasy
+#     dane_podgrupy <- dane[[i]][dane$Class == klasa]
+#     
+#     # Rysujemy wykres Q-Q
+#     qqnorm(dane_podgrupy, 
+#            main = paste("Q-Q Plot:", nazwa_kolumny, "-", klasa),
+#            xlab = "Teoretyczne kwantyle", 
+#            ylab = "Kwantyle z próby")
+#     
+#     # Dodajemy czerwoną linię referencyjną
+#     qqline(dane_podgrupy, col = "red", lwd = 2)
+#   }
+# }
+```
+
+
+Ewidentnie dane nie pochodzą z rozkładu normalnego. Ale wylosójmy podpróby i lukniemy jak to wygląda.
+
+```{r}
+library(nortest)
+library(tidyr)
+set.seed(123)
+
+p_proporcja <- 300 / nrow(dane)
+indeksy_podproba <- createDataPartition(dane$Class, p = p_proporcja, list = FALSE)
+
+podproba_bean <- dane[indeksy_podproba, ]
+
+tabela_normalnosci <- podproba_bean %>%
+  
+  
+  pivot_longer(cols = -Class, names_to = "Zmienna", values_to = "Wartosc") %>%
+  
+  
+  group_by(Class, Zmienna) %>%
+  
+  
+  summarise(
+    Werdykt = {
+      
+      czyste_dane <- na.omit(Wartosc)
+      
+      if (length(czyste_dane) >= 7) {
+        p_val <- ad.test(czyste_dane)$p.value
+        
+        
+        if (p_val < 0.05) "NIE-normalny" else "Normalny"
+      } else {
+        "Za mała próba"
+      }
+    },
+    .groups = "drop"
+  ) %>%
+  
+  
+  pivot_wider(names_from = Zmienna, values_from = Werdykt)
+
+
+print(tabela_normalnosci)
+```
+
+Nie wszytkie dane pochodzą z rozkłądu normalnego, przy danych typu Shape Factor ma to sens gdyż bardzo polegają na poprzednich kolumnach. W ogolności jednak nawet bez patrzenia na ShapeFactors nie mamy spełnionych założeń. Testem był test Andersona Darlinga
+
+## Podział zbioru, Standaryzajcja i Normalizacja
+
+Robimy podział na zbiór uczący i walidacyjny i testowy według proporcji 60:20:20
+
+
+```{r}
+
+indeksy_train <- createDataPartition(dane$Class, p = 0.6, list = FALSE)
+trainset <- as.data.frame(dane[indeksy_train, ])
+
+
+temp_rest <- dane[-indeksy_train, ]
+
+
+indeksy_test <- createDataPartition(temp_rest$Class, p = 0.5, list = FALSE)
+
+testset  <- as.data.frame(temp_rest[indeksy_test, ])  
+finalset <- as.data.frame(temp_rest[-indeksy_test, ])
+
+```
+
+
+Proporcje
+
+```{r}
+prop.table(table(testset$Class))
+prop.table(table(trainset$Class))
+prop.table(table(finalset$Class))
+```
+Podobne proporcje wiec fasolek w obu subsetach wiec git
+
+### Standaryzacja i Normalizacja 
+
+```{r}
+srtrain=colMeans(trainset[,1:16])
+stdtrain=apply(trainset[,1:16], 2, sd)
+
+ztrain= trainset
+ztrain[,1:16] =scale(trainset[,1:16])
+```
+
+```{r}
+ztest=testset
+for(i in 1:16) {
+  ztest[, i] = (testset[, i] - srtrain[i]) / stdtrain[i]
+}
+```
+
+Tu robimy normalizacje
+
+```{r}
+normalize=function(x){
+  return((x-min(x))/(max(x)-min(x)))
+         }
+```
+
+
+
+```{r}
+ntrain = trainset
+ntrain[, 1:16] = apply(trainset[, 1:16],2, normalize)
+
+```
+
+
+
+```{r}
+mins = apply(trainset[, 1:16], 2, min)
+maxs = apply(trainset[, 1:16], 2, max)
+
+
+ntest = testset
+for(i in 1:16) {
+  ntest[, i] = (testset[, i] - mins[i]) / (maxs[i] - mins[i])
+}
+```
+
+
+
+
+# BUDOWA MODELU I JEGO OCENA
+
+Zaczynamy od modelu pełnego
+
+```{r}
+set.seed(123)
+
+LDA_pełny=lda(Class~.,data=trainset)
+
+```
+
+Predykcja:
+
+
+```{r}
+
+Pred_LDA_pełny=predict(LDA_pełny,newdata = testset)
+```
+
+```{r}
+CrossTable(testset$Class,Pred_LDA_pełny$class,prop.chisq = FALSE)
+
+```
+
+```{r}
+set.seed(123) 
+dane_indeksy <- createDataPartition(trainset$Class, p = 0.02, list = FALSE)
+maly_trainset <- trainset[dane_indeksy, ]
+
+
+kolory_tla <- c("#E41A1C33", "#377EB833", "#4DAF4A33", "#984EA333", "#FF7F0033", "#FFFF3333", "#A6562833")
+
+
+partimat(Class ~ ShapeFactor1 + ShapeFactor2 + ShapeFactor3 + Compactness, 
+         data = maly_trainset, 
+         method = "lda",
+         cex = 0.5,               
+         col.text = "black",           
+         image.colors = kolory_tla,    
+         main = "Wykresy partycji")
+```
+
+
+```{r}
+
+accuracy = sum(diag(table(testset$Class, Pred_LDA_pełny$class))) / nrow(testset)
+
+
+
+
+print(paste0("Accuracy modelu LDA_pełny: ", round(accuracy * 100, 2), "%"))
+```
+
+
+
+Dokonano wizualizacji, za pomocą pakietu plotly, dla pierwszych 3 LD (niosą najwięcej informacji)
+
+```{r}
+plot_data <- as.data.frame(Pred_LDA_pełny$x[, 1:3])
+
+
+plot_data$Class <- testset$Class
+
+
+wykres_3d <- plot_ly(plot_data, 
+                     x = ~LD1, y = ~LD2, z = ~LD3, 
+                     color = ~Class, 
+                     type = 'scatter3d', 
+                     mode = 'markers',
+                     marker = list(size = 3, opacity = 0.7)) %>%
+  plotly::layout(title = "Interaktywna Wizualizacja 3D Modelu Pełnego LDA",
+         scene = list(xaxis = list(title = 'LD1'),
+                      yaxis = list(title = 'LD2'),
+                      zaxis = list(title = 'LD3')))
+
+
+wykres_3d
+```
+
+
+```{r}
+
+wszystkie_ld <- as.data.frame(Pred_LDA_pełny$x)
+wszystkie_ld$Class <- testset$Class
+
+
+ggplot(wszystkie_ld, aes(x = Class, y = LD4, fill = Class)) +
+  geom_boxplot() +
+  theme_minimal() +
+  labs(title = "Rozkład klas na osi LD4", 
+       subtitle = "Sprawdzenie, jakie niuanse wychwytuje czwarta funkcja dyskryminacyjna")
+
+
+ggplot(wszystkie_ld, aes(x = Class, y = LD5, fill = Class)) +
+  geom_boxplot() +
+  theme_minimal() +
+  labs(title = "Rozkład klas na osi LD5", 
+       subtitle = "Sprawdzenie, jakie niuanse wychwytuje piąta funkcja dyskryminacyjna")
+
+
+ggplot(wszystkie_ld, aes(x = Class, y = LD6, fill = Class)) +
+  geom_boxplot() +
+  theme_minimal() +
+  labs(title = "Rozkład klas na osi LD6", 
+       subtitle = "Sprawdzenie, jakie niuanse wychwytuje szósta funkcja dyskryminacyjna")
+```
+
+
+# POPRAWA MODELU
+
+## Zabawa z LDA
+
+Użyjmy sobie backwardu i zobaczymy jak to poleci.
+
+Jak to działa:
+
+Algorytm za pomocą 10-krotnej walidacji krzyżowej. Dla każdej rundy oblicza "correctness rate" (liczba złych odpowiedzi/liczba wszytkich odpowiedzi) i oblicza średnią "correectness rate". Metodą prób i błedów odrzuca jedną zmienną i sprawdza czy "correctnes rate" polepszył się o conajmniej 2%, w przeciwnym przypadku algorytm kończy działanie.
+
+```{r}
+set.seed(123)
+
+LDBackward <- stepclass(Class ~ ., data = trainset, method = "lda", direction = "backward", improvement = 0.02)
+
+
+LDA_Backward <- lda(LDBackward$formula, data = trainset)
+
+
+Pred_LDA_Backward=predict(LDA_Backward,newdata = testset)
+
+
+accuracy = sum(diag(table(testset$Class, Pred_LDA_Backward$class))) / nrow(testset)
+
+
+
+
+print(paste0("Accuracy modelu LDA_Backward: ", round(accuracy * 100, 2), "%"))
+```
+Poprawność podobna jak dla modelu pełnego, jednak ten jest prostszy, więc zostaje na ten moment liderem.
+
+
+
+Teraz sprawdzimy metodę eliminacji Backward dla ustandaryzowanego zbioru.
+
+
+```{r}
+set.seed(123)
+Stand_LDBackward=stepclass(Class ~ ., data = ztrain, method = "lda", direction = "backward",improvement=0.02) 
+
+Stand_LDA_Backward<- lda(Stand_LDBackward$formula, data = ztrain)
+
+
+Stand_Pred_LDA_Backward=predict(Stand_LDA_Backward,newdata = ztest) 
+
+accuracy = sum(diag(table(ztest$Class, Stand_Pred_LDA_Backward$class))) / nrow(ztest)
+
+
+print(paste0("Accuracy modelu Stand_LDA_Backward: ", round(accuracy * 100, 2), "%"))
+```
+Bardzo podobne accuracy
+
+
+
+```{r}
+set.seed(123)
+Norm_LDBackward=stepclass(Class ~ ., data = ntrain, method = "lda", direction = "backward",improvement=0.02) 
+
+
+Norm_LDA_Backward=lda(Norm_LDBackward$formula,data=ntrain)
+
+
+Norm_Pred_LDA_Backward=predict(Norm_LDA_Backward,newdata = ntest)
+
+
+accuracy = sum(diag(table(ntest$Class, Norm_Pred_LDA_Backward$class))) / nrow(ntest)
+
+
+
+
+print(paste0("Accuracy modelu Norm_LDA_Backward: ", round(accuracy * 100, 2), "%"))
+```
+
+
+## Zabawa z QDA
+
+ZOBACZMY QDA. Na początku model pełny.
+```{r}
+set.seed(123)
+QD=qda(Class ~ ., data  = trainset)
+
+QPred=predict(QD,newdata = testset)
+
+accuracy = sum(diag(table(testset$Class, QPred$class))) / nrow(testset)
+
+
+print(paste0("Accuracy modelu QD: ", round(accuracy * 100, 2), "%"))
+```
+
+Natępnie robimy Backward:
+
+```{r}
+set.seed(123)
+QD_Backward=stepclass(Class ~ ., data = trainset, method = "qda", direction = "backward",improvement=0.02)
+
+
+QDA_Backward=qda(QD_Backward$formula,data=trainset)
+
+Pred_QDA_Backward=predict(QDA_Backward,newdata = testset)
+
+accuracy = sum(diag(table(testset$Class, Pred_QDA_Backward$class))) / nrow(testset)
+
+
+print(paste0("Accuracy modelu QDA_Backward: ", round(accuracy * 100, 2), "%"))
+```
+
+
+Teraz robimy przy standaryzacji.
+
+```{r}
+set.seed(123)
+#Backward
+Stand_QD_Backward=stepclass(Class ~ ., data = ztrain, method = "qda", direction = "backward",improvement=0.02)
+
+# Budowa Modelu
+Stand_QDA_Backward=qda(Stand_QD_Backward$formula,data=ztrain)
+#Test
+Stand_Pred_QDA_Backward=predict(Stand_QDA_Backward,newdata = ztest)
+
+accuracy = sum(diag(table(ztest$Class, Stand_Pred_QDA_Backward$class))) / nrow(ztest)
+
+
+print(paste0("Accuracy modelu Stand_QDA_Backward: ", round(accuracy * 100, 2), "%"))
+```
+
+
+Normalizacjaa
+
+```{r}
+set.seed(123)
+#Backward
+Norm_QD_Backward=stepclass(Class ~ ., data = ntrain, method = "qda", direction = "backward",improvement=0.02)
+
+
+Norm_QDA_Backward=qda(Norm_QD_Backward$formula,data=ntrain)
+
+Norm_Pred_QDA_Backward=predict(Norm_QDA_Backward,newdata = ntest)
+
+accuracy = sum(diag(table(ntest$Class, Norm_Pred_QDA_Backward$class))) / nrow(ntest)
+
+
+print(paste0("Accuracy modelu Norm_Pred_QDA_Backward: ", round(accuracy * 100, 2), "%"))
+```
+Nieco niższe od tego wyżej i bardziej rozbudowane wiec nie.
+
+## Box-Cox 
+
+Całkiem, całkiem ogólnie QDA jest lepsze.
+
+Zrobimy teraz Boxa Coxa, będzie on jednak robiony tylko dla wersji po PCA, gdyż istnieje ogromna zależnośc między zmiennymi. I R wywalał masę ostrzeżeń.
+
+### Odrazu dla wszytkich data-setów robimy Box-Cox + PCA. Ustawiamy parametr thresh na 99% - to znaczy iż algorytm PCA ma zostawić dokładnie tyle zmiennych aby łącznie wyjaśniały one 99% całkowitej wariancji, tj. suma wartości własnych składowych głównych PC ma stanowić co najmniej 99% całkowitej sumy wartości własnych składowych.
+
+
+
+```{r}
+set.seed(123)
+pre_proc_pca = preProcess(trainset, method = c("BoxCox","pca"), thresh = 0.99)
+
+
+train_pca = predict(pre_proc_pca, trainset)
+test_pca = predict(pre_proc_pca, testset)
+
+```
+
+
+Z-SCORE
+
+Uwaga: Poniższy zbiór testowy i walidacyjny zostay poddane tu taj Z_Score oraz Box-Cox i PCA, gdyż skorzystanie z wcześniejszej Z_Score mogłoby wygenerować ujemne wyniki, które przy transformacji Box-cox są niedopuszczalne.
+```{r}
+set.seed(123)
+pre_proc_pca_z = preProcess(trainset, method = c("BoxCox", "center", "scale", "pca"), thresh = 0.99)
+
+
+ztrain_pca = predict(pre_proc_pca_z, trainset)
+ztest_pca = predict(pre_proc_pca_z, testset)
+
+```
+NORMALIZACJA
+
+```{r}
+set.seed(123)
+pre_proc_pca_n = preProcess(ntrain, method = c("BoxCox", "pca"), thresh = 0.99)
+
+
+ntrain_pca = predict(pre_proc_pca_n, ntrain)
+ntest_pca = predict(pre_proc_pca_n, ntest)
+```
+
+### LDA
+
+
+```{r}
+set.seed(123)
+PCALDABackward=stepclass(Class ~ ., data = train_pca, method = "lda", direction = "backward",improvement=0.02)
+
+PCA_LDA=lda(PCALDABackward$formula,data=train_pca)
+
+Pred_PCA_LDA=predict(PCA_LDA,newdata =test_pca)
+
+accuracy = sum(diag(table(test_pca$Class, Pred_PCA_LDA$class))) / nrow(test_pca)
+
+
+print(paste0("Accuracy modelu PCA_LDA: ", round(accuracy * 100, 2), "%"))
+```
+PO Z SCORE
+```{r}
+set.seed(123)
+#Backward
+Z_PCALDABackward=stepclass(Class ~ ., data = ztrain_pca, method = "lda", direction = "backward",improvement=0.02)
+
+#Model
+Stand_PCA_LDA=lda(Z_PCALDABackward$formula,data=ztrain_pca)
+
+#Test
+Stand_Pred_PCA_LDA=predict(Stand_PCA_LDA,newdata =ztest_pca)
+
+accuracy = sum(diag(table(ztest_pca$Class, Stand_Pred_PCA_LDA$class))) / nrow(ztest_pca)
+
+
+print(paste0("Accuracy modelu Stand_PCA_LDA: ", round(accuracy * 100, 2), "%"))
+```
+
+
+```{r}
+
+set.seed(123)
+#Backward
+N_PCALDABackward=stepclass(Class ~ ., data = ntrain_pca, method = "lda", direction = "backward",improvement=0.02)
+
+#Model
+
+Norm_PCA_LDA=lda(N_PCALDABackward$formula,data=ntrain_pca)
+
+#Test
+Norm_Pred_PCA_LDA=predict(Norm_PCA_LDA,newdata =ntest_pca)
+
+accuracy = sum(diag(table(ntest_pca$Class, Norm_Pred_PCA_LDA$class))) / nrow(ntest_pca)
+
+
+print(paste0("Accuracy modelu Norm_PCA_LDA: ", round(accuracy * 100, 2), "%"))
+```
+### QDA
+
+
+```{r}
+
+set.seed(123)
+#Backward
+PCAQDABackward=stepclass(Class ~ ., data = train_pca, method = "qda", direction = "backward",improvement=0.02)
+
+#model
+PCA_QDA_Backward=qda(PCAQDABackward$formula,data=train_pca)
+
+#Test
+Pred_PCA_QDA=predict(PCA_QDA_Backward,newdata =test_pca)
+
+accuracy = sum(diag(table(test_pca$Class, Pred_PCA_QDA$class))) / nrow(test_pca)
+
+
+print(paste0("Accuracy modelu PCA_QDA_Backward: ", round(accuracy * 100, 2), "%"))
+```
+
+Dla Z_SCORE
+```{r}
+set.seed(123)
+#Backward
+Z_PCAQDABackward=stepclass(Class ~ ., data = ztrain_pca, method = "qda", direction = "backward",improvement=0.02)
+
+
+#Model
+Stand_PCA_QDA_Backward=qda(Z_PCAQDABackward$formula,data=ztrain_pca)
+
+#Test
+Stand_Pred_PCA_QDA=predict(Stand_PCA_QDA_Backward,newdata =ztest_pca)
+
+accuracy = sum(diag(table(ztest_pca$Class, Stand_Pred_PCA_QDA$class))) / nrow(ztest_pca)
+
+
+print(paste0("Accuracy modelu Stand_PCA_QDA: ", round(accuracy * 100, 2), "%"))
+```
+
+
+
+```{r}
+set.seed(123)
+#Backward
+N_PCAQDABackward=stepclass(Class ~ ., data = ntrain_pca, method = "qda", direction = "backward",improvement=0.02)
+
+
+#Model
+Norm_PCA_QDA_Backward=qda(N_PCAQDABackward$formula,data=ntrain_pca)
+
+#Test
+
+Norm_Pred_PCA_QDA=predict(Norm_PCA_QDA_Backward,newdata =ntest_pca)
+
+accuracy = sum(diag(table(ntest_pca$Class, Norm_Pred_PCA_QDA$class))) / nrow(ntest_pca)
+
+
+print(paste0("Accuracy modelu N_PCAQDAF: ", round(accuracy * 100, 2), "%"))
+```
+
+Najlepszy model to QDA po Boc-COX i PCA z normalizacją
+
+# PRÓBA GENERALNA
+
+zbiór finalny:
+
+
+
+```{r}
+nfinalset = finalset
+for(i in 1:16) {
+  nfinalset[, i] = (finalset[, i] - mins[i]) / (maxs[i] - mins[i])
+}
+
+nfinal_pca = predict(pre_proc_pca_n, nfinalset)
+```
+
+
+
+
+```{r}
+set.seed(123)
+Finalny=predict(Norm_PCA_QDA_Backward,newdata =nfinal_pca)
+
+accuracy = sum(diag(table(nfinal_pca$Class, Finalny$class))) / nrow(nfinal_pca)
+
+
+print(paste0("Accuracy modelu N_PCA_QDA_Backward: ", round(accuracy * 100, 2), "%"))
+```
+
+Globalnie tak mu wyszło, jeszcze trzeba lokalnie (crosstable)
+
+```{r}
+CrossTable(nfinal_pca$Class,Finalny$class,prop.chisq = FALSE)
+```
+
+
+
+ 
+```{r}
+set.seed(123) 
+dane_indeksy2 <- createDataPartition(ntrain_pca$Class, p = 0.02, list = FALSE)
+maly_trainset2 <- ntrain_pca[dane_indeksy2, ]
+
+
+
+partimat(Class ~ PC1 + PC2 + PC3, 
+         data = maly_trainset2, 
+         method = "qda",
+         cex = 0.5,               
+         col.text = "black",           
+         image.colors = kolory_tla,    
+         main = "Wykresy partycji")
+```
+ 
+ 
+```{r}
+
+# 1. Konwertujemy Twój ostateczny zbiór testowy na zwykłą ramkę danych
+final_plot_data <- as.data.frame(nfinal_pca)
+
+# 2. Upewniamy się, że klasa fasolki jest traktowana jako kategoria do legendy
+final_plot_data$Class <- as.factor(final_plot_data$Class)
+
+# 3. Tworzymy trójwymiarową przestrzeń składowych głównych PC1, PC2 i PC3
+wykres_final_3d <- plot_ly(final_plot_data, 
+                           x = ~PC1, y = ~PC2, z = ~PC3, 
+                           color = ~Class, 
+                           type = 'scatter3d', 
+                           mode = 'markers',
+                           marker = list(size = 3, opacity = 0.7)) %>%
+  plotly::layout(title = "Wizualizacja Przestrzeni PCA",
+         scene = list(xaxis = list(title = 'PC1'),
+                      yaxis = list(title = 'PC2'),
+                      zaxis = list(title = 'PC3')))
+
+# 4. Wyświetlamy interaktywny wykres
+wykres_final_3d
+```
+ 
+ 
+```{r}
+
+# 1. Konwertujemy zbiór finalny na klasyczną ramkę danych
+final_boxplot_data <- as.data.frame(nfinal_pca)
+final_boxplot_data$Class <- as.factor(final_boxplot_data$Class)
+
+# Wykres 1: Rozkład klas na czwartej składowej głównej (PC4)
+ggplot(final_boxplot_data, aes(x = Class, y = PC4, fill = Class)) +
+  geom_boxplot(alpha = 0.8, outlier.size = 1.5) +
+  theme_minimal() +
+  labs(title = "Rozkład odmian fasoli na osi PC4",
+       x = "Odmiana fasoli",
+       y = "Czwarta składowa główna (PC4)") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "none")
+
+# Wykres 2: Rozkład klas na piątej składowej głównej (PC5)
+ggplot(final_boxplot_data, aes(x = Class, y = PC5, fill = Class)) +
+  geom_boxplot(alpha = 0.8, outlier.size = 1.5) +
+  theme_minimal() +
+  labs(title = "Rozkład odmian fasoli na osi PC5",
+       x = "Odmiana fasoli",
+       y = "Piąta składowa główna (PC5)") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "none")
+```
+ 
+ 
+# Drzewo Decyzyjne
+
+
+
+## 1. DRZEWO — ORYGINALNY TRAINSET
+
+```{r}
+
+set.seed(123)
+
+# Budowa drzewa
+tree_model <- tree(Class ~ ., data = trainset)
+
+# Podsumowanie drzewa
+summary(tree_model)
+
+# Wizualizacja
+plot(tree_model)
+text(tree_model, pretty = 0)
+
+predictions <- predict(tree_model, newdata = testset, type = "class")
+
+accuracy <- sum(predictions == testset$Class) / nrow(testset)
+cat("Dokładność tree_model:", round(100*accuracy, 2), "\n")
+
+
+```
+
+
+## 2. DRZEWO — TRAIN PO PCA
+
+```{r}
+set.seed(123)
+
+# Upewniamy się że Class jest factorem
+train_pca$Class <- as.factor(train_pca$Class)
+test_pca$Class <- as.factor(test_pca$Class)
+
+# Budowa drzewa
+tree_pca <- tree(Class ~ ., data = train_pca)
+
+summary(tree_pca)
+
+# Wizualizacja
+plot(tree_pca)
+text(tree_pca, pretty = 0)
+
+predictions_pca <- predict(tree_pca, newdata = test_pca, type = "class")
+accuracy_pca <- sum(predictions_pca == test_pca$Class) / nrow(test_pca)
+cat("Dokładność tree_pca:", round(100*accuracy_pca, 2), "\n")
+
+```
+
+
+## 3. DRZEWO — Z-SCORE
+
+```{r}
+set.seed(123)
+
+ztrain$Class <- as.factor(ztrain$Class)
+ztest$Class <- as.factor(ztest$Class)
+
+ztree <- tree(Class ~ ., data = ztrain)
+
+summary(ztree)
+
+plot(ztree)
+text(ztree, pretty = 0)
+
+predictions_z <- predict(ztree, newdata = ztest, type = "class")
+accuracy_z <- sum(predictions_z == ztest$Class) / nrow(ztest)
+cat("Dokładność ztree:", round(100*accuracy_z, 2), "\n")
+```
+## 4. DRZEWO — NORMALIZACJA
+```{r}
+set.seed(123)
+
+ntrain$Class <- as.factor(ntrain$Class)
+ntest$Class <- as.factor(ntest$Class)
+
+ntree <- tree(Class ~ ., data = ntrain)
+
+summary(ntree)
+
+plot(ntree)
+text(ntree, pretty = 0)
+
+predictions_n <- predict(ntree, newdata = ntest, type = "class")
+accuracy_n <- sum(predictions_n == ntest$Class) / nrow(ntest)
+cat("Dokładność ntree:", round(100*accuracy_n, 2), "\n")
+```
+
+
+
+##  5. BOX-COX + Z-SCORE + PCA
+
+```{r}
+set.seed(123)
+
+ztrain_pca$Class <- as.factor(ztrain_pca$Class)
+ztest_pca$Class <- as.factor(ztest_pca$Class)
+
+ztree_pca <- tree(Class ~ ., data = ztrain_pca)
+
+summary(ztree_pca)
+
+plot(ztree_pca)
+text(ztree_pca, pretty = 0)
+
+predictions_z_pca <- predict(ztree_pca, newdata = ztest_pca, type = "class")
+accuracy_z_pca <- sum(predictions_z_pca == ztest_pca$Class) / nrow(ztest_pca)
+cat("Dokładność ztrain_pca:", round(100*accuracy_z_pca, 2), "\n")
+```
+
+## 6. BOX-COX + NORMALIZACJA + PCA
+
+```{r}
+set.seed(123)
+
+ntrain_pca$Class <- as.factor(ntrain_pca$Class)
+ntest_pca$Class <- as.factor(ntest_pca$Class)
+
+ntree_pca <- tree(Class ~ ., data = ntrain_pca)
+
+summary(ntree_pca)
+
+plot(ntree_pca)
+text(ntree_pca, pretty = 0)
+
+predictions_n_pca <- predict(ntree_pca, newdata = ntest_pca, type = "class")
+accuracy_n_pca <- sum(predictions_n_pca == ntest_pca$Class) / nrow(ntest_pca)
+cat("Dokładność ntrain_pca:", round(100*accuracy_n_pca, 2), "\n")
+```
+# Nastepnie CV+przycinanie
+
+## 1.DRZEWO NA ORYGINALNYM TRAINIE
+
+```{r}
+cv_tree <- cv.tree(tree_model,
+                   FUN = prune.misclass)
+
+cv_tree
+
+# Wykres CV
+par(mfrow = c(1,2))
+
+plot(cv_tree$size,
+     cv_tree$dev,
+     type = "b",
+     xlab = "Liczba liści",
+     ylab = "Błąd CV")
+
+plot(cv_tree$k,
+     cv_tree$dev,
+     type = "b",
+     xlab = "k",
+     ylab = "Błąd CV")
+
+# Najlepszy rozmiar drzewa
+best_size <- cv_tree$size[
+  which.min(cv_tree$dev)
+]
+
+best_size
+
+# Przycinanie drzewa
+prune_tree <- prune.misclass(tree_model,
+                             best = best_size)
+
+# Wizualizacja przyciętego drzewa
+plot(prune_tree)
+text(prune_tree, pretty = 0)
+
+# ---------------------------------------------------------
+# Predykcja
+# ---------------------------------------------------------
+
+testset$Class <- as.factor(testset$Class)
+
+pred_tree <- predict(prune_tree,
+                     testset,
+                     type = "class")
+
+pred_tree <- factor(pred_tree,
+                    levels = levels(testset$Class))
+
+cm_tree <- confusionMatrix(pred_tree,
+                           testset$Class)
+
+print(cm_tree$table)
+
+print(100 * round(cm_tree$overall["Accuracy"], 4))
+```
+## 2.DRZEWO - TRAIN + PCA
+
+```{r}
+cv_tree_pca <- cv.tree(tree_pca, FUN = prune.misclass)
+par(mfrow = c(1,2))
+plot(cv_tree_pca$size, cv_tree_pca$dev, type = "b", xlab = "Liczba liści", ylab = "Błąd CV")
+plot(cv_tree_pca$k, cv_tree_pca$dev, type = "b", xlab = "k", ylab = "Błąd CV")
+
+best_size_pca <- cv_tree_pca$size[which.min(cv_tree_pca$dev)]
+prune_tree_pca <- prune.misclass(tree_pca, best = best_size_pca)
+
+plot(prune_tree_pca)
+text(prune_tree_pca, pretty = 0)
+
+test_pca$Class <- as.factor(test_pca$Class)
+pred_tree_pca <- predict(prune_tree_pca, test_pca, type = "class")
+pred_tree_pca <- factor(pred_tree_pca, levels = levels(test_pca$Class))
+
+cm_tree_pca <- confusionMatrix(pred_tree_pca, test_pca$Class)
+print(100 * round(cm_tree_pca$overall["Accuracy"], 4))
+```
+## 3.DRZEWO Z-SCORE
+
+```{r}
+cv_ztree <- cv.tree(ztree, FUN = prune.misclass)
+par(mfrow = c(1,2))
+plot(cv_ztree$size, cv_ztree$dev, type = "b", xlab = "Liczba liści", ylab = "Błąd CV")
+plot(cv_ztree$k, cv_ztree$dev, type = "b", xlab = "k", ylab = "Błąd CV")
+
+best_size_z <- cv_ztree$size[which.min(cv_ztree$dev)]
+prune_ztree <- prune.misclass(ztree, best = best_size_z)
+
+plot(prune_ztree)
+text(prune_ztree, pretty = 0)
+
+ztest$Class <- as.factor(ztest$Class)
+pred_ztree <- predict(prune_ztree, ztest, type = "class")
+pred_ztree <- factor(pred_ztree, levels = levels(ztest$Class))
+
+cm_ztree <- confusionMatrix(pred_ztree, ztest$Class)
+print(100 * round(cm_ztree$overall["Accuracy"], 4))
+```
+## 4. DRZEWO NORMALIZACJA
+```{r}
+cv_ntree <- cv.tree(ntree, FUN = prune.misclass)
+par(mfrow = c(1,2))
+plot(cv_ntree$size, cv_ntree$dev, type = "b", xlab = "Liczba liści", ylab = "Błąd CV")
+plot(cv_ntree$k, cv_ntree$dev, type = "b", xlab = "k", ylab = "Błąd CV")
+
+best_size_n <- cv_ntree$size[which.min(cv_ntree$dev)]
+prune_ntree <- prune.misclass(ntree, best = best_size_n)
+
+plot(prune_ntree)
+text(prune_ntree, pretty = 0)
+
+ntest$Class <- as.factor(ntest$Class)
+pred_ntree <- predict(prune_ntree, ntest, type = "class")
+pred_ntree <- factor(pred_ntree, levels = levels(ntest$Class))
+
+cm_ntree <- confusionMatrix(pred_ntree, ntest$Class)
+print(100 * round(cm_ntree$overall["Accuracy"], 4))
+```
+
+## 5.DRZEWO - Z_SCORE + PCA
+
+```{r}
+cv_ztree_pca <- cv.tree(ztree_pca, FUN = prune.misclass)
+par(mfrow = c(1,2))
+plot(cv_ztree_pca$size, cv_ztree_pca$dev, type = "b", xlab = "Liczba liści", ylab = "Błąd CV")
+plot(cv_ztree_pca$k, cv_ztree_pca$dev, type = "b", xlab = "k", ylab = "Błąd CV")
+
+best_size_z_pca <- cv_ztree_pca$size[which.min(cv_ztree_pca$dev)]
+prune_ztree_pca <- prune.misclass(ztree_pca, best = best_size_z_pca)
+
+plot(prune_ztree_pca)
+text(prune_ztree_pca, pretty = 0)
+
+ztest_pca$Class <- as.factor(ztest_pca$Class)
+pred_ztree_pca <- predict(prune_ztree_pca, ztest_pca, type = "class")
+pred_ztree_pca <- factor(pred_ztree_pca, levels = levels(ztest_pca$Class))
+
+cm_ztree_pca <- confusionMatrix(pred_ztree_pca, ztest_pca$Class)
+print(100 * round(cm_ztree_pca$overall["Accuracy"], 4))
+```
+## 6.DRZEWO - NORMALIZACJA + PCA
+```{r}
+cv_ntree_pca <- cv.tree(ntree_pca, FUN = prune.misclass)
+par(mfrow = c(1,2))
+plot(cv_ntree_pca$size, cv_ntree_pca$dev, type = "b", xlab = "Liczba liści", ylab = "Błąd CV")
+plot(cv_ntree_pca$k, cv_ntree_pca$dev, type = "b", xlab = "k", ylab = "Błąd CV")
+
+best_size_n_pca <- cv_ntree_pca$size[which.min(cv_ntree_pca$dev)]
+prune_ntree_pca <- prune.misclass(ntree_pca, best = best_size_n_pca)
+
+plot(prune_ntree_pca)
+text(prune_ntree_pca, pretty = 0)
+
+ntest_pca$Class <- as.factor(ntest_pca$Class)
+pred_ntree_pca <- predict(prune_ntree_pca, ntest_pca, type = "class")
+pred_ntree_pca <- factor(pred_ntree_pca, levels = levels(ntest_pca$Class))
+
+cm_ntree_pca <- confusionMatrix(pred_ntree_pca, ntest_pca$Class)
+print(100 * round(cm_ntree_pca$overall["Accuracy"], 4))
+```
+Nic ważnego, nadal QDA jest na topie
+
+
+
+# XGBOOST (tylko dla zwykłedo traina bo projekt jest już dużo za duży)
+
+
+
+
+```{r}
+
+set.seed(123)
+
+x_train <- as.matrix(trainset[, -which(names(trainset) == "Class")])
+x_test  <- as.matrix(testset[, -which(names(testset) == "Class")])
+
+y_train <- as.numeric(as.factor(trainset$Class)) - 1
+y_test  <- as.numeric(as.factor(testset$Class)) - 1
+
+
+dtrain <- xgb.DMatrix(data = x_train, label = y_train)
+dtest  <- xgb.DMatrix(data = x_test, label = y_test)
+
+
+params_list <- list(
+  objective     = "multi:softprob", 
+  num_class     = 7,                
+  eval_metric   = "mlogloss",
+  max_depth     = 2,
+  learning_rate = 1,
+  nthread       = 2
+)
+
+
+bstModel <- xgb.train(
+  params  = params_list,
+  data    = dtrain,          
+  nrounds = 2                
+)
+
+
+pred <- predict(bstModel, dtest)
+
+
+pred_matrix <- matrix(pred, ncol = 7, byrow = FALSE)
+prediction  <- max.col(pred_matrix) - 1
+
+accuracy <- mean(prediction == y_test)
+
+print(paste("Accuracy modelu XGBOOST:", round(accuracy * 100, 2), "%"))
+```
+Jeszcze tylko spróbujemy linear i dość
+
+```{r}
+
+set.seed(123)
+
+
+
+params_lin <- list(
+  booster     = "gblinear",       
+  objective   = "multi:softprob", 
+  num_class   = 7,                
+  eval_metric = "mlogloss",     
+  nthread     = 2
+)
+
+
+linModel <- xgb.train(
+  params  = params_lin,
+  data    = dtrain,         
+  nrounds = 150               
+)
+
+
+pred <- predict(linModel, dtest)
+
+
+pred_matrix <- matrix(pred, ncol = 7, byrow = FALSE)
+prediction  <- max.col(pred_matrix) - 1
+
+
+accuracy_lin <- mean(prediction == y_test)
+
+print(paste("Accuracy modelu XGBOOST z linear coś tam:", round(accuracy_lin * 100, 2), "%"))
+```
+
+
+
